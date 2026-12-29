@@ -1669,6 +1669,32 @@
   }
 
   /* 消除道具：只消掉卡槽最下面那一格（索引 0），不是清空整个卡槽 */
+  /* 保证「每种水果的存活数永远是偶数」：否则最后一颗同款永远配不上，关卡会卡死 */
+  function easeParity(t, skipEntry) {
+    const pile = fruits.filter(f => !f.dead && !f.dying && f.t === t);
+    const chute = col.filter(c => c !== skipEntry && c.state !== "pop" && c.t === t);
+    if ((pile.length + chute.length) % 2 === 0) return false;
+
+    if (pile.length) {
+      // 果堆里还有同款：让它一起消失，玩家拿到的仍是「成对」的进度
+      const f = pile[pile.length - 1];
+      f.dead = true;
+      f.dying = true;
+      f.life = 0;
+      burst({ x: f.hx, y: f.hy, r: f.r * 1.2, t: f.t }, 8);
+      rings.push({ x: f.hx, y: f.hy, r: f.r, life: 0, max: 0.42, c: TYPES[f.t].l });
+      return true;
+    }
+    if (chute.length) {
+      const c = chute[chute.length - 1];
+      c.state = "pop";
+      c.pop = 0;
+      burst({ x: c.x, y: c.y, r: slotR * 1.1, t: c.t }, 8);
+      return true;
+    }
+    return false;
+  }
+
   function useBomb() {
     if (phase !== "play") return;
     if (!col.length) { sfxBad(); toast("卡槽是空的"); return; }
@@ -1678,14 +1704,15 @@
     e.pop = 0;
     burst({ x: e.x, y: e.y, r: slotR * 1.2, t: e.t }, 7);
     rings.push({ x: e.x, y: e.y, r: slotR * 0.9, life: 0, max: 0.4, c: TYPES[e.t].l });
-    score += 8;
-    cleared++;
+    const paired = easeParity(e.t, e);          // 炸掉一颗会把这一种削成单数，必须再清一颗同款
+    score += paired ? 12 : 8;
+    cleared += paired ? 2 : 1;
     sfxBomb();
     floaters.push({
       x: W / 2, y: slotY(0) - slotR * 2.4, text: "消除最下面一颗", life: 0, max: 1.1,
       size: 18, color: "#ffd166"
     });
-    toast("最下面那颗消掉啦");
+    toast(paired ? "最下面那颗消掉了，同款那颗一起清掉" : "最下面那颗消掉啦");
     checkTimer = 0.26;
     updateHud();
   }
