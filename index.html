@@ -405,6 +405,7 @@
   let cleared = 0;
   let combo = 0;
   let comboTimer = 0;
+  const COMBO_WIN = 2.8;                            // 连消窗口（秒）：窗口内再消一对就累加，超时重新从 1 算
   let bombLeft = 2;
   let shuffleLeft = 2;
   let capacity = 4;           // 卡槽格数（固定 4 格，扩容机制已移除）
@@ -1604,7 +1605,7 @@
       b.state = "pop"; b.pop = 0;
 
       if (comboTimer > 0) combo++; else combo = 1;
-      comboTimer = 1.7;
+      comboTimer = COMBO_WIN;
       const mult = 1 + (combo - 1) * 0.25;
       const gain = Math.round(24 * mult);
       score += gain;
@@ -2133,17 +2134,47 @@ const SPRITE_DATA = [
     drawFloaters(dt);
     drawLevelBanner(dt);          // 开局「解锁新水果」横幅（1.8 秒自行淡出）
 
-    // 连消倒计时条
+    // 连消提示：胶囊本身当倒计时（金色进度从右往左退），左右写「连消 xN · 得分 ×1.25」
     if (comboTimer > 0 && combo >= 2) {
-      const w = W * 0.3, x = (W - w) / 2, y = 92;
+      const frac = clamp(comboTimer / COMBO_WIN, 0, 1);
+      const mult = (1 + (combo - 1) * 0.25).toFixed(2).replace(/0$/, "");
+      const label = "连消 x" + combo;
+      const sub = "得分 ×" + mult;
+
       ctx.save();
-      ctx.globalAlpha = 0.85;
-      ctx.fillStyle = "rgba(0,0,0,0.25)";
-      roundRect(ctx, x, y, w, 5, 3);
+      ctx.textBaseline = "middle";
+      ctx.font = "900 13px " + EMOJI_FONT;
+      const w1 = ctx.measureText(label).width;
+      ctx.font = "800 11px " + EMOJI_FONT;
+      const w2 = ctx.measureText(sub).width;
+
+      const padX = 11, gap = 7, bw = Math.min(W - 24, w1 + gap + w2 + padX * 2), bh = 24;
+      const bx = (W - bw) / 2, by = 70;
+
+      ctx.fillStyle = "rgba(6, 24, 40, .88)";
+      roundRect(ctx, bx, by, bw, bh, bh / 2);
       ctx.fill();
+
+      // 时间填充：随 comboTimer 递减而变短
+      ctx.save();
+      roundRect(ctx, bx, by, bw, bh, bh / 2);
+      ctx.clip();
+      ctx.fillStyle = frac < 0.34 ? "rgba(255, 150, 80, .42)" : "rgba(255, 209, 102, .40)";
+      ctx.fillRect(bx, by, bw * frac, bh);
+      ctx.restore();
+
+      ctx.strokeStyle = frac < 0.34 ? "rgba(255, 150, 80, .95)" : "rgba(255, 209, 102, .9)";
+      ctx.lineWidth = 1.5;
+      roundRect(ctx, bx, by, bw, bh, bh / 2);
+      ctx.stroke();
+
+      ctx.textAlign = "left";
+      ctx.font = "900 13px " + EMOJI_FONT;
       ctx.fillStyle = "#ffd166";
-      roundRect(ctx, x, y, w * (comboTimer / 1.7), 5, 3);
-      ctx.fill();
+      ctx.fillText(label, bx + padX, by + bh / 2 + 0.5);
+      ctx.font = "800 11px " + EMOJI_FONT;
+      ctx.fillStyle = "rgba(255, 255, 255, .93)";
+      ctx.fillText(sub, bx + padX + w1 + gap, by + bh / 2 + 1);
       ctx.restore();
     }
 
