@@ -229,7 +229,7 @@
     <div class="rules">
       <div class="rule"><span class="n">1</span><span>点任意一颗水果，只有它会往下掉，落到两侧斜坡滚进中央卡槽</span></div>
       <div class="rule"><span class="n">2</span><span>下落路上被别的水果挡住就会卡在那个位置，换个没挡住的点</span></div>
-      <div class="rule"><span class="n">3</span><span>卡槽里上下相邻两颗同款自动消掉；「消除」只炸掉最下面那一格，「打乱」重排果堆</span></div>
+      <div class="rule"><span class="n">3</span><span>卡槽里上下相邻两颗同款自动消掉；「消除」从果堆里随机消掉一对同款，「打乱」重排果堆</span></div>
     </div>
     <button class="big-btn" id="playBtn">开始游戏</button>
     <button class="big-btn ghost" id="lvlBtn">选关</button>
@@ -365,6 +365,7 @@
   let R = 21;                 // 悬浮水果半径
   let baseR = 30;             // 母版半径（数量多时 R 会自适应缩小）
   const PILE_GAP = 2.9;       // 果堆最低一颗：圆心离坡面的距离（底边留出 1.9r 的空当）
+  const PILE_SHOW = 40;       // 一屏固定摆多少颗：所有关卡同一尺寸，多的排队从上方补进来
   let leftX = 10, rightX = 400;
   let slotR = 17;             // 卡槽半径
   let slotSp = 39;            // 卡槽间距
@@ -376,7 +377,11 @@
   let cloudTop = 84, cloudBot = 430;
   let skyGrad = null, wallCanvas = null;
 
-  let fruits = [];            // 悬浮水果
+  let fruits = [];            // 悬浮水果（当前摆在画面上的这批）
+  let pending = [];           // 还没投放的水果：消掉一颗就从上方补一颗进来
+  let pileCap = PILE_SHOW;    // 一屏最多摆多少颗（按画面尺寸算出来的实际上限）
+  let feedTimer = 0;          // 补料节奏，避免几颗同时砸下来
+  let sinkNeed = 0;           // 果堆顶部还要往下沉多少像素：投放新水果时累积，分几帧滑下去
   let col = [];               // 卡槽，索引 0 在最下面
   let particles = [];
   let floaters = [];
@@ -510,7 +515,9 @@
     leftX = W * 0.02;
     rightX = W - leftX;
     baseR = clamp(W * 0.072, 18, 36);
-    const expect = (fruits && fruits.length) || levelConfig(level).count;
+    // 一屏固定摆 PILE_SHOW 颗：R 只跟画面尺寸和一个固定颗数有关，
+    // 所以第 1 关和第 30 关的水果大小完全一致，多的水果排队从上方补进来
+    const expect = PILE_SHOW;
 
     // 消除/打乱已改成坑口两侧的小按钮，中间不再占一条横栏：卡槽能一路压到画面底部，
     // 整个石墙＋坑洞跟着下移，上方就多出一大截给水果下落
@@ -518,8 +525,9 @@
     cloudTop = 96;
 
     // 水果半径和果堆面积互相咬合：迭代几次，让一屏正好铺满 expect 颗水果
+    // 注意可用高度要扣掉果堆上下沿留出的空当（上 0.4R、下 2.9R），否则堆顶会被顶出画面
     R = baseR;
-    for (let pass = 0; pass < 3; pass++) {
+    for (let pass = 0; pass < 6; pass++) {
       slotR = clamp(R * 0.72, 12, 21);
       slotSp = slotR * 2 + 5;
       chuteW = slotR * 2 + 14;
@@ -527,11 +535,16 @@
       const topY = bottomSlotY - (capacity - 1) * slotSp;
       // 墙顶往上让出一段，给两侧的斜坡留出落差
       wallTop = clamp(topY - 84, H * 0.26, H - 150);
-      const pileH = Math.max(64, wallTop - cloudTop - 8);
+      const bandH = Math.max(64, wallTop - cloudTop - 3.3 * R);
       // 蜂窝排布下每颗占约 2.1r × 2.2r 的格子（留一点行间空隙）
-      R = clamp(Math.sqrt((W * 0.94) * pileH / (expect * 3.85)), 11, baseR);
+      R = clamp(Math.sqrt((W * 0.94) * bandH / (expect * 3.85)), 11, baseR);
     }
     cloudBot = Math.max(cloudTop + 120, wallTop - 20);
+    // 留 4% 的余量：补进来的水果大小不一，得给它留出能塞进去的空当
+    R *= 0.96;
+    // 实际能摆下的颗数（用同一段可用高度校正，保证首屏不溢出画面）
+    const bandH2 = Math.max(64, wallTop - cloudTop - 3.3 * R);
+    pileCap = clamp(Math.min(PILE_SHOW, Math.round((W * 0.94) * bandH2 / (R * R * 3.85))), 24, 46);
 
     // 两侧斜坡：外侧高、靠中央坑口低，水果落上去会往里滚
     const topSlotY = bottomSlotY - (capacity - 1) * slotSp;
@@ -1120,6 +1133,9 @@
     rescuePending = false;
     returnTimer = 0;
     backFlights = [];
+    pending = [];
+    feedTimer = 0;
+    sinkNeed = 0;
 
     layoutScene();
 
@@ -1155,7 +1171,12 @@
     });
     seq.sort(() => Math.random() - 0.5);
 
-    seq.forEach(t => {
+    // 分批投放：先只摆一屏的量，剩下的排队，消掉一颗就从上方补一颗
+    const headN = Math.min(seq.length, pileCap);
+    const head = seq.slice(0, headN);
+    pending = seq.slice(headN).map(t => ({ t: t }));
+
+    head.forEach(t => {
       fruits.push({
         id: allId++, t: t,
         x: 0, y: 0, hx: 0, hy: 0,
@@ -1213,7 +1234,7 @@
       }
     }
 
-    total = fruits.length;
+    total = fruits.length + pending.length;
     bombLeft = cfg.bomb;
     shuffleLeft = cfg.shuffle;
     buildWall();
@@ -1225,7 +1246,7 @@
   function fruitAt(x, y) {
     for (let i = fruits.length - 1; i >= 0; i--) {
       const f = fruits[i];
-      if (f.dead || f.dying) continue;
+      if (f.dead || f.dying || f.feed) continue;   // 正在从上方补下来的那颗先不给点
       const dx = f.x - x, dy = f.y - y;
       if (dx * dx + dy * dy <= f.r * f.r * 1.08) return f;
     }
@@ -1233,17 +1254,302 @@
   }
 
   function remainingCount() {
-    return fruits.filter(f => !f.dead).length + col.length;
+    return pending.length + fruits.filter(f => !f.dead).length + col.length;
   }
 
   /* 掉落的永远只有玩家点的那一颗：点一下它就开始自由下落 */
   function dropFruit(f) {
-    if (phase !== "play" || f.dead || f.dying || f.fly) return;
+    if (phase !== "play" || f.dead || f.dying || f.fly || f.feed) return;
     if (col.length >= capacity) { jam(f); return; }
     f.homeX = f.hx; f.homeY = f.hy;          // 记下它在果堆里的原位，塞满时原样还回去
     f.fly = { vx: rnd(-11, 11), vy: 50, t: 0, slow: 0, hitCd: 0 };
     f.sq = 1.04;
     tone(320 + Math.random() * 110, 200, 0.05, "triangle", 0.03);
+  }
+
+  /* 画面上现在占着位置的水果数量（正在补下来的也算，否则会补过头） */
+  function visiblePileCount() {
+    let n = 0;
+    for (const f of fruits) if (!f.dead && !f.dying) n++;
+    return n;
+  }
+
+  /* 一颗水果最多能往下滑多远：被下方边界或下面那颗水果挡住为止 */
+  function sagRoom(f, others) {
+    let room = rampYAt(f.hx) - f.r * PILE_GAP - f.hy;
+    for (const o of others) {
+      if (o === f) continue;
+      const dyB = o.hy - f.hy;
+      if (dyB <= 0) continue;                       // 只看在它下面的
+      const dx = Math.abs(o.hx - f.hx);
+      if (dx > f.r + o.r + 0.4) continue;
+      const reach = Math.sqrt(Math.max(0, (f.r + o.r + 0.4) * (f.r + o.r + 0.4) - dx * dx));
+      const allow = dyB - reach;
+      if (allow < room) room = allow;
+    }
+    return Math.max(0, room);
+  }
+
+  /* 沉降：水果是从下方被消掉的，所以整片果堆顺着重力往下滑，把顶部空间让出来。
+     只改 y，x 和散落的相对形态原样不动；下方第一批被坑口挡住，上面的就顺势往下补齐 */
+  function sagPile(dt) {
+    if (phase !== "play" || sinkNeed <= 0.3) return;
+    const list = fruits.filter(f => !f.dead && !f.dying && !f.fly && !f.feed);
+    if (!list.length) { sinkNeed = 0; return; }
+    const top0 = Math.min(...list.map(f => f.hy - f.r));
+    const step = Math.min(dt * 210, sinkNeed);        // 慢慢滑下去，看得见"整堆在下沉"
+    let moved = 0;
+    list.sort((a, b) => b.hy - a.hy);                 // 从最下面那颗开始往下压
+    for (const f of list) {
+      const room = sagRoom(f, fruits);                // 下落中/投放中的也算障碍
+      if (room <= 0.02) continue;
+      const dy = Math.min(room, step);
+      f.hy += dy;
+      const lim = rampYAt(f.hx) - f.r * PILE_GAP;
+      if (f.hy > lim) f.hy = lim;
+      if (dy > moved) moved = dy;
+    }
+    if (moved <= 0.02) { sinkNeed = 0; return; }      // 已经压到底了，别再挂着
+    const top1 = Math.min(...fruits.filter(f => !f.dead && !f.dying).map(f => f.hy - f.r));
+    sinkNeed = Math.max(0, sinkNeed - Math.max(0, top0 - top1));
+  }
+
+  /* 投放：新水果从画面上方靠重力落下，撞到别的果就只推自己，顺着弧面滑，落定后并入果堆 */
+  function feedPile(dt) {
+    if (feedTimer > 0) feedTimer = Math.max(0, feedTimer - dt);
+    if (phase !== "play" || !pending.length || feedTimer > 0) return;
+    if (visiblePileCount() >= pileCap) return;
+
+    const item = pending.shift();
+    const r = R * (SIZE[item.t] || 1);
+    // 落在果堆最"薄"的那一段：让整堆像被填平一样均匀长高，不会一直往同一处堆
+    const loX = leftX + r * 1.02, hiX = rightX - r * 1.02;
+    const cands = [];
+    for (let k = 0; k < 9; k++) {
+      const x = loX + (hiX - loX) * (k / 8);
+      let top = rampYAt(x);
+      for (const f of fruits) {
+        if (f.dead || f.dying) continue;
+        if (Math.abs((f.feed ? f.x : f.hx) - x) > f.r + r * 0.6) continue;
+        top = Math.min(top, (f.feed ? f.y : f.hy) - f.r);
+      }
+      cands.push({ x: x, top: top });
+    }
+    cands.sort((a, b) => b.top - a.top);
+
+    // 入场点：从上往下试最薄的几列，挑一条"水果真能落进画面"的缝。
+    // 整片果堆已经顶到画面上沿、哪一列都塞不进来时，这一颗先退回排队，等玩家消掉几颗再来——
+    // 绝不能塞在画面外：画面外的水果看不见也点不到，remaining 又清不掉，这一关就永远过不去了
+    let spot = null;
+    for (const c of cands) {
+      const x = clamp(c.x + rnd(-r * 0.5, r * 0.5), loX, hiX);
+      const land = c.top - r - 1.5;                   // 这一列落下去会停在哪
+      if (land < r * 0.35) continue;                  // 落点会压到画面上沿外 → 这一列塞不进可见的水果
+      // 出场高度：绝不插在别人身上，也不从画面上沿上方太远的地方下来
+      let y = 6 + r * 0.1;
+      for (const f of fruits) {
+        if (f.dead || f.dying) continue;
+        if (Math.abs((f.feed ? f.x : f.hx) - x) > f.r + r) continue;
+        y = Math.min(y, (f.feed ? f.y : f.hy) - f.r - r - 1.5);
+      }
+      y = Math.max(-r * 2, Math.min(y, land));
+      let clear = true;
+      for (const f of fruits) {
+        if (f.dead || f.dying) continue;
+        const ox = f.feed ? f.x : f.hx, oy = f.feed ? f.y : f.hy;
+        if (Math.hypot(x - ox, y - oy) < f.r + r + 0.6) { clear = false; break; }
+      }
+      if (!clear) continue;
+      spot = { x: x, y: y };
+      break;
+    }
+    if (!spot) {
+      // 顶部真的没缝：这一颗先退回排队，同时催一下整堆下沉（往已经消掉水果的那几个空档里滑），
+      // 空带一出来它就能下来。绝不能塞在画面外——那样的水果看不见、点不到，这一关会卡死
+      pending.unshift(item);
+      sinkNeed = Math.max(sinkNeed, r * 0.9);
+      feedTimer = 0.45;
+      return;
+    }
+    const fx = spot.x, fy = spot.y;
+
+    fruits.push({
+      id: allId++, t: item.t,
+      x: fx, y: fy, hx: fx, hy: fy,
+      ph: rnd(0, 6.28), rot: 0,
+      r: r, dead: false, dying: false, life: 0,
+      sq: 0.94,
+      feed: { vx: rnd(-90, 90), vy: 60, t: 0, rest: 0 }
+    });
+    // 顶部得先腾出位置：整片果堆往下沉一个水果位，新水果正好落进这条空带
+    sinkNeed = Math.min(sinkNeed + r * 1.05, r * 2.4);
+    feedTimer = 0.1;                              // 几颗同时消失时依次下来，不一起砸
+  }
+
+  /* 投放中的水果：重力 + 只推自己的圆碰撞，落定后写回 hx/hy 成为果堆的一员 */
+  function updateFeed(dt) {
+    for (const f of fruits) {
+      if (f.dead || !f.feed) continue;
+      const fd = f.feed;
+
+      // 落定阶段：着落点已经挑好，直接放过去（这一步只做兜底，正常情况都是物理落下来的）
+      if (fd.seat) { finishFeed(f); continue; }
+
+      fd.t += dt;
+      fd.vy = Math.min(520, fd.vy + 900 * dt);
+      f.x += fd.vx * dt;
+      f.y += fd.vy * dt;
+      f.sq += (1 - f.sq) * Math.min(1, dt * 12);
+
+      // 左右夹边
+      const loX = leftX + f.r * 1.02, hiX = rightX - f.r * 1.02;
+      if (f.x < loX) { f.x = loX; fd.vx = -fd.vx * 0.2; }
+      if (f.x > hiX) { f.x = hiX; fd.vx = -fd.vx * 0.2; }
+
+      // 与其它水果碰撞：只推开自己；撞在肩上就顺着弧面滚下去，别停在别人头顶
+      let touched = false, supported = 0;
+      for (let pass = 0; pass < 2; pass++) {
+        for (const o of fruits) {
+          if (o === f || o.dead || o.dying) continue;
+          const ox = o.feed ? o.x : o.hx, oy = o.feed ? o.y : o.hy;
+          const need = f.r + o.r + 0.4;
+          const dx = f.x - ox, dy = f.y - oy;
+          const d = Math.hypot(dx, dy) || 0.01;
+          if (d >= need) continue;
+          touched = true;
+          const nx = dx / d, ny = dy / d;
+          f.x = ox + nx * need;
+          f.y = oy + ny * need;
+          const vn = fd.vx * nx + fd.vy * ny;
+          if (vn < 0) { fd.vx -= vn * nx; fd.vy -= vn * ny; }
+          if (ny < -0.62) {                       // 对方在下面托着 → 这才是"落稳"
+            supported += 1;
+            fd.vx *= 0.5;
+            fd.vy *= 0.9;
+          } else {                                // 撞在斜面/侧面 → 给一个侧向的劲儿，滚下去找缝
+            fd.vx = nx * Math.max(110, Math.abs(fd.vx));
+            fd.vy *= 0.8;
+          }
+        }
+      }
+      if (supported) touched = true;
+
+      // 最下方边界：绝不踏进坑口/斜坡下方
+      const floorY = rampYAt(f.x) - f.r * PILE_GAP;
+      if (f.y > floorY) { f.y = floorY; if (fd.vy > 0) fd.vy = 0; touched = true; }
+      if (f.y < -f.r * 2) { f.y = -f.r * 2; if (fd.vy < 0) fd.vy = 0; }
+      f.hx = f.x; f.hy = f.y;                       // 让还没落定的这颗也参与别人的碰撞/沉降
+
+      // 落定：被下面托住且几乎不动（光搭在肩上不算），或超时兜底
+      if ((supported || f.y >= floorY - 0.5) && Math.abs(fd.vy) < 70) fd.rest += dt; else fd.rest = 0;
+      if (fd.rest > 0.1 || fd.t > 1.8) finishFeed(f);
+    }
+  }
+
+  /* 给落定的水果找一个真能站住的位置：以自己的 x 为主，左右各试几档，
+     从下往上摸第一个不压人的高度，挑最靠下的那个，等于顺着果堆的肩滑进缝里 */
+  function findSeat(f) {
+    const hit = (x, y) => {
+      for (const o of fruits) {
+        if (o === f || o.dead || o.dying) continue;
+        const ox = o.feed ? o.x : o.hx, oy = o.feed ? o.y : o.hy;
+        if (Math.hypot(x - ox, y - oy) < f.r + o.r + 0.35) return true;
+      }
+      return false;
+    };
+    const loX = leftX + f.r * 1.02, hiX = rightX - f.r * 1.02;
+    const topY = 6 + f.r * 0.1;
+    let best = null;
+    for (const dx of [0, 7, -7, 14, -14, 21, -21, 28, -28, 35, -35, 42, -42]) {
+      const x = clamp(f.x + dx, loX, hiX);
+      const floorY = rampYAt(x) - f.r * PILE_GAP;
+      for (let y = floorY; y >= topY; y -= 4) {
+        if (hit(x, y)) continue;
+        if (!best || y > best.y + 0.5 || (Math.abs(y - best.y) <= 0.5 && Math.abs(dx) < Math.abs(best.dx))) {
+          best = { x: x, y: y, dx: dx };
+        }
+        break;
+      }
+    }
+    if (best) return best;
+    // 就近那几列都塞不进去（果堆顶到画面上沿、缝在别处）：整片扫一遍，挑最靠下、离它最近的那块空
+    let far = null, farScore = Infinity;
+    const stepX = Math.max(6, f.r * 0.45), stepY = Math.max(4, f.r * 0.35);
+    for (let x = loX; x <= hiX + 0.01; x += stepX) {
+      const floorY = rampYAt(x) - f.r * PILE_GAP;
+      for (let y = floorY; y >= topY; y -= stepY) {
+        if (hit(x, y)) continue;
+        const score = (floorY - y) * 2 + Math.abs(x - f.x) * 0.8;
+        if (score < farScore) { farScore = score; far = { x: x, y: y, dx: x - f.x }; }
+        break;
+      }
+    }
+    return far;
+  }
+
+  function finishFeed(f) {
+    const fd = f.feed;
+    f.x = clamp(f.x, leftX + f.r * 1.02, rightX - f.r * 1.02);
+    f.y = clamp(f.y, -f.r * 2, rampYAt(f.x) - f.r * PILE_GAP);
+    f.hx = f.x; f.hy = f.y;
+    // 已经压着别人的话，只把自己往上顶，直到挨不上（不挪老水果）
+    const hitAny = () => {
+      for (const o of fruits) {
+        if (o === f || o.dead || o.dying) continue;
+        if (Math.hypot(f.x - o.hx, f.y - o.hy) < f.r + o.r + 0.25) return true;
+      }
+      return false;
+    };
+    for (let it = 0; it < 40; it++) {
+      let moved = false;
+      for (const o of fruits) {
+        if (o === f || o.dead || o.dying) continue;
+        const need = f.r + o.r + 0.3;
+        const dx = f.x - o.hx, dy = f.y - o.hy;
+        const d = Math.hypot(dx, dy) || 0.01;
+        if (d < need) {
+          const push = need - d;
+          f.x += dx / d * push;
+          f.y += dy / d * push;
+          moved = true;
+        }
+      }
+      f.x = clamp(f.x, leftX + f.r * 1.02, rightX - f.r * 1.02);
+      f.y = clamp(f.y, -f.r * 2, rampYAt(f.x) - f.r * PILE_GAP);
+      if (!moved) break;
+    }
+    // 还是压着人（被夹在两条边/堆里）：找一个真正空着的位置落下去
+    if (hitAny()) {
+      const seat = findSeat(f);
+      if (seat) { f.x = seat.x; f.y = seat.y; }
+    }
+    // 兜底：要是它还贴在画面上沿外（整片果堆顶到了画面顶端、真的一点缝都没有），就不硬塞——
+    // 退回排队，等玩家消掉几颗、顶部腾出空带再下来。停在画面外等于"看不见、点不到"，
+    // remaining 又清不掉，这一关会被彻底卡死
+    if (f.y < f.r * 0.3) {
+      f.feed = null;
+      f.dead = true;
+      pending.unshift({ t: f.t });
+      feedTimer = Math.max(feedTimer, 0.45);
+      return;
+    }
+    f.hx = f.x; f.hy = f.y;
+    f.feed = null;
+    f.sq = 0.9;
+  }
+
+  /* 兜底：任何一颗"跑到画面外"的水果都是异常——它看不见、点不到，但 remaining 还挂着，
+     这一关就永远清不完。能塞回可见区域就塞，塞不回去就退回排队等空位 */
+  function rescueStragglers() {
+    for (const f of fruits) {
+      if (f.dead || f.dying || f.feed || f.fly) continue;
+      if (f.hy >= f.r * 0.3 && f.hy <= rampYAt(f.hx) + 0.5) continue;   // 正常待在画面里
+      const seat = findSeat(f);
+      if (seat) { f.hx = f.x = seat.x; f.hy = f.y = seat.y; continue; }
+      f.dead = true;
+      pending.unshift({ t: f.t });
+      feedTimer = Math.max(feedTimer, 0.45);
+    }
   }
 
   /* 位置 x,y 上放半径 o.r 的果子，会不会压到别人 */
@@ -1261,7 +1567,7 @@
       if (f.dead || !f.fly) continue;
       const fl = f.fly;
       fl.t += dt;
-      fl.vy = Math.min(2500, fl.vy + 2600 * dt);
+      fl.vy = Math.min(520, fl.vy + 1000 * dt);
       f.hx += fl.vx * dt;
       f.hy += fl.vy * dt;
 
@@ -1668,51 +1974,47 @@
     if (particles.length > 420) particles.splice(0, particles.length - 420);
   }
 
-  /* 消除道具：只消掉卡槽最下面那一格（索引 0），不是清空整个卡槽 */
-  /* 保证「每种水果的存活数永远是偶数」：否则最后一颗同款永远配不上，关卡会卡死 */
-  function easeParity(t, skipEntry) {
-    const pile = fruits.filter(f => !f.dead && !f.dying && f.t === t);
-    const chute = col.filter(c => c !== skipEntry && c.state !== "pop" && c.t === t);
-    if ((pile.length + chute.length) % 2 === 0) return false;
+  /* 消除道具：从当前画面上的水果堆里随机挑一种，把这一对一起消掉
+     —— 一次消 2 颗同款，每种水果的数量永远是偶数，不会留下配不上的孤儿 */
+  function findBombPair() {
+    const live = fruits.filter(f => !f.dead && !f.dying && !f.feed);
+    const groups = {};
+    live.forEach(f => { (groups[f.t] = groups[f.t] || []).push(f); });
+    const kinds = Object.keys(groups).filter(k => groups[k].length >= 2);
+    if (!kinds.length) return null;
+    const t = +kinds[(Math.random() * kinds.length) | 0];
+    const arr = groups[t];
+    let a = arr[0], b = arr[1], best = Infinity;
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        const d = Math.hypot(arr[i].hx - arr[j].hx, arr[i].hy - arr[j].hy);
+        if (d < best) { best = d; a = arr[i]; b = arr[j]; }   // 挑挨着的那一对，看着像一起炸
+      }
+    }
+    return [a, b];
+  }
 
-    if (pile.length) {
-      // 果堆里还有同款：让它一起消失，玩家拿到的仍是「成对」的进度
-      const f = pile[pile.length - 1];
+  function useBomb(pair) {
+    if (phase !== "play") return;
+    const p = pair || findBombPair();
+    if (!p) { sfxBad(); toast("果堆里还没有成对的水果"); return; }
+    const t = p[0].t;
+    p.forEach(f => {
       f.dead = true;
       f.dying = true;
       f.life = 0;
-      burst({ x: f.hx, y: f.hy, r: f.r * 1.2, t: f.t }, 8);
+      f.fly = null;
+      burst({ x: f.hx, y: f.hy, r: f.r * 1.15, t: f.t }, 8);
       rings.push({ x: f.hx, y: f.hy, r: f.r, life: 0, max: 0.42, c: TYPES[f.t].l });
-      return true;
-    }
-    if (chute.length) {
-      const c = chute[chute.length - 1];
-      c.state = "pop";
-      c.pop = 0;
-      burst({ x: c.x, y: c.y, r: slotR * 1.1, t: c.t }, 8);
-      return true;
-    }
-    return false;
-  }
-
-  function useBomb() {
-    if (phase !== "play") return;
-    if (!col.length) { sfxBad(); toast("卡槽是空的"); return; }
-    const e = col[0];
-    if (e.state === "pop" || e.state === "fall") return;
-    e.state = "pop";
-    e.pop = 0;
-    burst({ x: e.x, y: e.y, r: slotR * 1.2, t: e.t }, 7);
-    rings.push({ x: e.x, y: e.y, r: slotR * 0.9, life: 0, max: 0.4, c: TYPES[e.t].l });
-    const paired = easeParity(e.t, e);          // 炸掉一颗会把这一种削成单数，必须再清一颗同款
-    score += paired ? 12 : 8;
-    cleared += paired ? 2 : 1;
+    });
+    score += 12;
+    cleared += 2;
     sfxBomb();
     floaters.push({
-      x: W / 2, y: slotY(0) - slotR * 2.4, text: "消除最下面一颗", life: 0, max: 1.1,
+      x: W / 2, y: slotY(0) - slotR * 2.4, text: "消掉一对「" + NAMES[t] + "」", life: 0, max: 1.1,
       size: 18, color: "#ffd166"
     });
-    toast(paired ? "最下面那颗消掉了，同款那颗一起清掉" : "最下面那颗消掉啦");
+    toast("随机消掉一对「" + NAMES[t] + "」");
     checkTimer = 0.26;
     updateHud();
   }
@@ -2123,11 +2425,14 @@ const SPRITE_DATA = [
 
     const tt = now() / 1000;
     updateFlights(dt);
+    feedPile(dt);
+    updateFeed(dt);
+    sagPile(dt);
+    if (phase === "play") rescueStragglers();
     fruits.forEach(f => {
       if (f.sq === undefined) f.sq = 1;
-      f.sq += (1 - f.sq) * Math.min(1, dt * 10);
-      f.x = f.hx;
-      f.y = f.hy;                      // 固定不动：不呼吸、不漂浮
+      if (!f.feed) f.sq += (1 - f.sq) * Math.min(1, dt * 10);
+      if (!f.feed) { f.x = f.hx; f.y = f.hy; }   // 固定不动：不呼吸、不漂浮（飞行中的那颗也要跟着走，否则画面上会原地不动）
       f.rot = 0;
       f.hot = f.id === hoverId;
     });
@@ -2151,9 +2456,10 @@ const SPRITE_DATA = [
 
     drawColFruits(false);
     drawHighlight();
-    fruits.forEach(f => drawFruit(f));
+    fruits.forEach(f => { if (!f.feed) drawFruit(f); });
     drawColFruits(true);          // 下落/滚动中的水果压在果堆最上层
     drawBackFlights();            // 正被送回原位的那颗再压一层
+    fruits.forEach(f => { if (f.feed) drawFruit(f); });   // 正从上方落下来的那颗压在最上层
 
     drawDusts(dt);
     drawRings(dt);
@@ -2368,11 +2674,11 @@ const SPRITE_DATA = [
   el.bombBtn.addEventListener("click", () => {
     if (phase !== "play") return;
     if (bombLeft <= 0) { sfxBad(); toast("本关的消除次数用完啦"); return; }
-    if (!col.length) { sfxBad(); toast("卡槽是空的，先落几颗水果"); return; }
-    if (col[0].state === "fall") { sfxBad(); toast("最下面那颗还在往下掉，稍等一下"); return; }
+    const pair = findBombPair();
+    if (!pair) { sfxBad(); toast("果堆里还没有成对的水果"); return; }
     bombLeft--;
     updatePowerUi();
-    useBomb();
+    useBomb(pair);
   });
 
   el.shuffleBtn.addEventListener("click", () => {
